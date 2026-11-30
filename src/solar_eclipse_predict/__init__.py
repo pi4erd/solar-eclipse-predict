@@ -63,7 +63,11 @@ class EclipseResult:
 
     @property
     def visible(self):
-        return self.sun_altitude_deg > 0
+        # this function determines whether the eclipse is visible
+        # -0.833 is the adjustment of when the eclipse is still considered
+        # as daytime, like sunset or sunrise
+        # real values vary with temperature and pressure
+        return self.sun_altitude_deg > -0.833
 
 
 def _overlap_fraction(rs, rm, d):
@@ -175,9 +179,9 @@ def candidate_eclipses(t0, t1, max_sep_deg=1.7):
 def main() -> None:
     model = EclipseModel()
     
-    t0 = _ts.utc(2024, 1, 1)
-    t1 = _ts.utc(2029, 1, 1)
-    lat, lon = 41.075075335236626, 1.1235146411671286
+    t0 = _ts.utc(2014, 1, 1)
+    t1 = _ts.utc(2017, 1, 1)
+    lat, lon = 71.2, -97.2
     
     eclipses_at_location = []
     eclipses_list = []
@@ -216,13 +220,18 @@ def main() -> None:
                     "lat": p[0],
                     "lon": p[1]
                 })
-        eclipses_list.append({
-            "range": {
-                "from": t0.utc_datetime().isoformat(),
-                "to": t1.utc_datetime().isoformat(),
-            },
-            "track": track,
-        })
+        
+        if track:
+            eclipses_list.append({
+                "range": {
+                    "from": min(track, key=lambda x: x['t'])['t'],
+                    "to": max(track, key=lambda x: x['t'])['t'],
+                },
+                "track": track,
+            })
+        else:
+            print(f"Bad solar eclipse at {t.utc_datetime()}")
+            pass # the eclipse was either partial (no umbra) or wasn't possible
         
     with open("eclipses_data.json", "w") as f:
         json.dump({
