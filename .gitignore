@@ -1,0 +1,6 @@
+.venv
+*.bsp
+
+eclipses_at_location.json
+eclipses_data.json
+
