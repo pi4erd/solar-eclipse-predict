@@ -88,15 +88,21 @@ def _overlap_fraction(
     output[partial_overlap] = lens_area / (np.pi * rs**2)
     return output
 
-# : Any to silence the annoying type errors cuz the library is poorly typed
-_ts: Any = sf.load.timescale()
-_eph: Any = sf.load("de440s.bsp")  # ~32 MB, downloaded once; covers 1849-2150
+
+@dataclass
+class FindEclipseResult:
+    t_max: float | np.ndarray
+    """Time of maxima"""
+    t_start: float | np.ndarray
+    """Time of the beginning of overlap"""
+    t_end: float | np.ndarray
+    """Time of the end of overlap"""
+    res: EclipseResult
+    """Eclipse result parameters"""
 
 
-def to_j2000(*utc_args):
-    # 2451545 is offset from start of julian calendar to j2000 ref point.
-    # works fine, idk more, ai made it
-    return float(_ts.utc(*utc_args).tt) - 2451545.0
+_ts: sf.Timescale = sf.load.timescale()
+_eph: Any = sf.load("de440s.bsp")  # ~32 MB, cached; covers 1849-2150
 
 
 @dataclass
@@ -105,12 +111,16 @@ class EclipseModel:
     moon_radius: float = 1737.4  # km
     
     @property
-    def earth_radius(self) -> Any:
-        return sf.wgs84.radius.km # km
+    def earth_radius(self) -> float | np.float64:
+        rad = sf.wgs84.radius.km # km
+        assert isinstance(rad, (float, np.float64))
+        return rad
     
     @property
-    def earth_polar_radius(self) -> Any:
-        return self.earth_radius * (1 - 1 / sf.wgs84.inverse_flattening)
+    def earth_polar_radius(self) -> float | np.float64:
+        rad = self.earth_radius * (1 - 1 / sf.wgs84.inverse_flattening)
+        assert isinstance(rad, (float, np.float64))
+        return rad
 
     def at(self, t, lat, lon, h=0.0) -> EclipseResult:
         """Calculate solar eclipse result from time, lat and lon.
@@ -151,11 +161,29 @@ class EclipseModel:
         h=0.0,
         step_min=10.0,
         visible_only=True
-    ) -> list[tuple[float | np.ndarray, EclipseResult]]:
+    ) -> list[FindEclipseResult]:
         """Finds local eclipse maxima at a location in [t0, t1] (days in j2000).
         """
         MINUTES_PER_DAY = 1440.0
         TERNARY_ITERATIONS = 60
+        BISECT_ITERATIONS = 60
+        HALF_WINDOW = 3 / 24 # useful for finding eclipse start and end times (within 3 hours of t_max)
+
+        def _contact_gap(t):
+            r = self.at(t, lat, lon, h)
+            return r.separation - (r.sun_radius + r.moon_radius)
+
+        def _find_contact(a, b):
+            gap_start = _contact_gap(a)
+            for _ in range(BISECT_ITERATIONS):
+                m = (a + b) / 2
+                gap_middle = _contact_gap(m)
+                
+                if gap_start * gap_middle <= 0:
+                    b = m
+                else:
+                    a, gap_start = m, gap_middle
+            return (a + b) / 2
         
         def separation_at(t):
             return self.at(t, lat, lon, h).separation_deg
@@ -185,30 +213,26 @@ class EclipseModel:
                 # keep only the eclipses which obscuration is >0, so area obscured
                 # is non-zero. Also, filter by whether visible from Earth location
                 # or obscured by the Earth itself
-                eclipses.append((t_max, res))
+                eclipses.append(FindEclipseResult(
+                    t_max=t_max,
+                    t_start=_find_contact(t_max - HALF_WINDOW, t_max),
+                    t_end=_find_contact(t_max, t_max + HALF_WINDOW),
+                    res=res,
+                ))
         
         return eclipses
 
-    def shadow_point(self, t):
-        """Sub-shadow point (lat, lon in deg) at Skyfield Time t, or None if the axis misses Earth."""
-        earth = _eph["earth"].at(t)
+    def _nearest_ellipsoid_intersection(
+        self,
+        origin: np.ndarray,
+        direction: np.ndarray
+    ) -> np.ndarray | None:
+        """Nearest point intersection with Earth ellipsoid from origin into direction.
         
-        sun = earth.observe(_eph["sun"]).frame_xyz(itrs).km   # sun in itrs
-        moon = earth.observe(_eph["moon"]).frame_xyz(itrs).km # moon in itrs
-
-        # normalized direction from Sun to Moon
-        shadow_axis = (moon - sun) / np.linalg.norm(moon - sun)
-        
-        surface_point = self.nearest_ellipsoid_intersection(moon, shadow_axis)
-        if surface_point is None:
-            return None
-        
-        position = ITRSPosition(sf.Distance(km=surface_point)).at(t)
-        lat, lon = sf.wgs84.latlon_of(position)
-        return lat.degrees, lon.degrees
-        
-    def nearest_ellipsoid_intersection(self, origin, direction):
-        """First point where the ray origin + s * direction meets the Earth ellipsoid, or None."""
+        origin: np.ndarray, shape (3,), ITRS position in km
+        direction: np.ndarray, shape (3,), direction vector in ITRS frame
+        Returns: np.ndarray, shape (3,), intersection point in ITRS, km, or None if the line misses
+        """
         inv_radii_sq = np.array([
             1 / self.earth_radius**2,
             1 / self.earth_radius**2,
@@ -225,8 +249,25 @@ class EclipseModel:
     
         distance = (-b - np.sqrt(discriminant)) / (2 * a)
         return origin + direction * distance
+    
+    def shadow_point(self, t):
+        """Sub-shadow point (lat, lon in deg) at Skyfield Time t, or None if the axis misses Earth."""
+        earth = _eph["earth"].at(t)
+        
+        sun = earth.observe(_eph["sun"]).frame_xyz(itrs).km   # sun in itrs
+        moon = earth.observe(_eph["moon"]).frame_xyz(itrs).km # moon in itrs
 
-
+        # normalized direction from Sun to Moon
+        shadow_axis = (moon - sun) / np.linalg.norm(moon - sun)
+        
+        surface_point = self._nearest_ellipsoid_intersection(moon, shadow_axis)
+        if surface_point is None:
+            return None
+        
+        position = ITRSPosition(sf.Distance(km=surface_point)).at(t)
+        lat, lon = sf.wgs84.latlon_of(position)
+        return lat.degrees, lon.degrees
+    
     def candidate_eclipses(self, t0: sf.Time, t1: sf.Time, max_sep_deg=1.7) -> list[sf.Time]:
         """Finds the new moons that might potentially be an eclipse (separated by threshold).
         
@@ -249,11 +290,19 @@ class EclipseModel:
         return output
 
 
+def to_j2000(t) -> sf.Time:
+    J2000_JD = 2451545.0 # Julian Date of J2000 epoch
+    return _ts.tt_jd(J2000_JD + t)
+
+
 def main() -> None:
     model = EclipseModel()
     
     t0 = _ts.utc(2014, 1, 1)
     t1 = _ts.utc(2017, 1, 1)
+    t0_date, t1_date = t0.utc_datetime(), t1.utc_datetime()
+    assert isinstance(t0_date, datetime) and isinstance(t1_date, datetime)
+    
     lat, lon = 71.2, -97.2
     
     eclipses_at_location = []
@@ -262,15 +311,23 @@ def main() -> None:
         tj = float(t.tt) - 2451545.0
         
         eclipse_data: dict | None = None
-        for tm, r in model.find_eclipses(tj - 1, tj + 1, lat, lon):
-            when = _ts.tt_jd(2451545.0 + tm).utc_datetime()
+        for result in model.find_eclipses(tj - 1, tj + 1, lat, lon):
+            t_max, r = result.t_max, result.res
+            when = to_j2000(t_max).utc_datetime()
             print(f"{when:%Y-%m-%d %H:%M:%S} UTC  obscuration={r.obscuration:.3f}")
+            
+            start_time = to_j2000(result.t_start).utc_datetime()
+            end_time = to_j2000(result.t_end).utc_datetime()
+            
+            assert isinstance(when, datetime)
+            assert isinstance(start_time, datetime)
+            assert isinstance(end_time, datetime)
             
             if eclipse_data is None:
                 eclipse_data = {
                     "datetimes": {
-                        "start": None, # TODO
-                        "end": None,
+                        "start": start_time.isoformat(), # TODO
+                        "end": end_time.isoformat(),
                         "maxima": when.isoformat(),
                     },
                     "obscuration": r.obscuration[()],
@@ -289,9 +346,13 @@ def main() -> None:
         for dm in range(-180, 181, 2):
             tt = _ts.tt_jd(t.tt + dm / 1440)
             p = model.shadow_point(tt)
+
+            t_date = tt.utc_datetime()
+            assert isinstance(t_date, datetime)
+            
             if p:
                 track.append({
-                    "t": tt.utc_datetime().isoformat(),
+                    "t": t_date.isoformat(),
                     "lat": p[0],
                     "lon": p[1]
                 })
@@ -306,13 +367,15 @@ def main() -> None:
             })
         else:
             print(f"Bad solar eclipse at {t.utc_datetime()}")
-            pass # the eclipse was either partial (no umbra) or wasn't possible
+            # the eclipse was either partial (no umbra) or wasn't possible
+            # TODO: partial eclipse modelling
+            pass
 
     with open("eclipses_data.json", "w") as f:
         json.dump({
             "range": {
-                "from": t0.utc_datetime().isoformat(),
-                "to": t1.utc_datetime().isoformat(),
+                "from": t0_date.isoformat(),
+                "to": t1_date.isoformat(),
             },
             "eclipses": eclipses_list,
         }, f, indent=2)
@@ -321,8 +384,8 @@ def main() -> None:
     with open("eclipses_at_location.json", "w") as f:
         json.dump({
             "range": {
-                "from": t0.utc_datetime().isoformat(),
-                "to": t1.utc_datetime().isoformat(),
+                "from": t0_date.isoformat(),
+                "to": t1_date.isoformat(),
             },
             "lat": lat,
             "lon": lon,
