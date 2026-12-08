@@ -9,84 +9,88 @@ Model: two Keplerian orbits (Earth-Moon barycenter around Sun, Moon around Earth
 linear precession of node/perigee, rotating oblate Earth, topocentric geometry.
 """
 from __future__ import annotations
+from typing import Any
 
 from dataclasses import dataclass, field
 from datetime import datetime
 from skyfield import almanac
 from skyfield.framelib import itrs
+from skyfield.toposlib import ITRSPosition
 
 import skyfield.api as sf
 import numpy as np
 import json
-
-G = 6.6743e-20  # km^3 kg^-1 s^-2
-SECONDS_PER_DAY = 86400.0
-AU = 149597870.7  # km
-
-
-@dataclass
-class Body:
-    radius: float  # km
-    mass: float  # kg
-
-
-@dataclass
-class Orbit:
-    """Elements at epoch. Angles in degrees, referenced to the ecliptic (fixed frame)."""
-    a: float  # semi-major axis, km
-    e: float
-    i: float  # inclination
-    raan: float  # longitude of ascending node
-    argp: float  # argument of periapsis
-    M0: float  # mean anomaly at epoch
-    period: float | None = None  # anomalistic period, days; None -> Kepler's 3rd law
-    raan_rate: float = 0.0  # deg/day
-    argp_rate: float = 0.0  # deg/day
-
-
-@dataclass
-class EarthRotation:
-    obliquity: float = 23.4392911  # deg
-    gmst0: float = 280.46061837  # Greenwich sidereal angle at epoch, deg
-    sidereal_day: float = 86164.0905  # s
-    flattening: float = 1 / 298.257223563
 
 
 @dataclass
 class EclipseResult:
     obscuration: np.ndarray  # fraction of solar disk AREA covered
     magnitude: np.ndarray  # fraction of solar DIAMETER covered (>1 for total)
-    separation_deg: np.ndarray  # Sun-Moon centre separation
-    sun_radius_deg: np.ndarray
-    moon_radius_deg: np.ndarray
-    sun_altitude_deg: np.ndarray
+    separation: np.ndarray  # Sun-Moon centre separation
+    sun_radius: np.ndarray
+    moon_radius: np.ndarray
+    sun_altitude: np.ndarray
 
     @property
     def visible(self):
         # this function determines whether the eclipse is visible
         # -0.833 is the adjustment of when the eclipse is still considered
-        # as daytime, like sunset or sunrise
+        # as daytime, like sunset or sunrise (due to atmospheric refraction mostly)
         # real values vary with temperature and pressure
-        return self.sun_altitude_deg > -0.833
+        return self.sun_altitude > np.radians(-0.833)
+    
+    @property
+    def separation_deg(self):
+        return np.degrees(self.separation)
+
+    @property
+    def sun_radius_deg(self):
+        return np.degrees(self.sun_radius)
+
+    @property
+    def moon_radius_deg(self):
+        return np.degrees(self.moon_radius)
 
 
-def _overlap_fraction(rs, rm, d):
-    """Fraction of the Sun's disk area covered by the Moon's disk (planar small-angle)."""
+def _overlap_fraction(
+    rs: np.ndarray | float,
+    rm: np.ndarray | float,
+    d: np.ndarray | float,
+) -> np.ndarray:
+    """A utility function that calculates the fraction of the Sun's disk
+    area covered by the Moon's disk from 0 to 1 (planar small-angle).
+    
+    rs: Angular sun radius (radians)
+    rm: Angular moon radius (radians)
+    d: Separation angle (radians)
+    """
+    # This function is written so that calculations can be vectorized, hence numpy
     rs, rm, d = np.broadcast_arrays(*(np.asarray(x, float) for x in (rs, rm, d)))
-    out = np.zeros(d.shape)
+    output = np.zeros(d.shape) # our fractions we want
+    
     full = d <= np.abs(rs - rm)
-    out[full] = np.minimum(1.0, rm[full] ** 2 / rs[full] ** 2)
-    part = (d > np.abs(rs - rm)) & (d < rs + rm)
-    s, m, dd = rs[part], rm[part], d[part]
-    c1 = np.clip((dd**2 + s**2 - m**2) / (2 * dd * s), -1, 1)
-    c2 = np.clip((dd**2 + m**2 - s**2) / (2 * dd * m), -1, 1)
-    k = (-dd + s + m) * (dd + s - m) * (dd - s + m) * (dd + s + m)
-    area = s**2 * np.arccos(c1) + m**2 * np.arccos(c2) - 0.5 * np.sqrt(np.maximum(k, 0))
-    out[part] = area / (np.pi * s**2)
-    return out
+    output[full] = np.minimum(1.0, rm[full] ** 2 / rs[full] ** 2) # area ratio
+    
+    partial_overlap = ~full & (d < rs + rm) # q: is there any overlap at all?
+    # leave only those with overlap
+    rs, rm, d = rs[partial_overlap], rm[partial_overlap], d[partial_overlap]
 
-_ts = sf.load.timescale()
-_eph = sf.load("de440s.bsp")  # ~32 MB, downloaded once; covers 1849-2150
+    # overlap angular distance
+    # these 4 terms calculate the area of the lens shape formed during overlap
+    # see https://mathworld.wolfram.com/Circle-CircleIntersection.html
+    frac_sun = np.clip((d**2 + rs**2 - rm**2) / (2 * d * rs), -1, 1)
+    frac_moon = np.clip((d**2 + rm**2 - rs**2) / (2 * d * rm), -1, 1)
+    kite_area_sq = (-d + rs + rm) * (d + rs - rm) * (d - rs + rm) * (d + rs + rm)
+    lens_area = rs**2 * np.arccos(frac_sun) \
+              + rm**2 * np.arccos(frac_moon) \
+              - 0.5 * np.sqrt(np.maximum(kite_area_sq, 0))
+    
+    output[partial_overlap] = lens_area / (np.pi * rs**2)
+    return output
+
+# : Any to silence the annoying type errors cuz the library is poorly typed
+_ts: Any = sf.load.timescale()
+_eph: Any = sf.load("de440s.bsp")  # ~32 MB, downloaded once; covers 1849-2150
 
 
 def to_j2000(*utc_args):
@@ -99,81 +103,150 @@ def to_j2000(*utc_args):
 class EclipseModel:
     sun_radius: float = 695700.0  # km
     moon_radius: float = 1737.4  # km
+    
+    @property
+    def earth_radius(self) -> Any:
+        return sf.wgs84.radius.km # km
+    
+    @property
+    def earth_polar_radius(self) -> Any:
+        return self.earth_radius * (1 - 1 / sf.wgs84.inverse_flattening)
 
     def at(self, t, lat, lon, h=0.0) -> EclipseResult:
-        """t: days since J2000.0 TT (scalar or array); lat/lon in deg; h in km."""
+        """Calculate solar eclipse result from time, lat and lon.
+        
+        t: days since J2000.0 TT (scalar or array);
+        lat: latitude in degrees
+        lon: longitude in degrees
+        h: elevation of observer from sea level, in km
+        """
         t = np.asarray(t, float)
-        tt = _ts.tt_jd(2451545.0 + (float(t) if t.ndim == 0 else t))
-        o = (_eph["earth"] + sf.wgs84.latlon(lat, lon, elevation_m=h * 1000)).at(tt)
-        s = o.observe(_eph["sun"]).apparent()
-        m = o.observe(_eph["moon"]).apparent()
-        rs = np.arcsin(self.sun_radius / s.distance().km)
-        rm = np.arcsin(self.moon_radius / m.distance().km)
-        sep = s.separation_from(m).radians
-        alt = s.altaz()[0].radians
-        deg = np.degrees
+        tt = _ts.tt_jd(2451545.0 + t) # time converted
+        
+        observer = (_eph["earth"] + sf.wgs84.latlon(lat, lon, elevation_m=h * 1000)).at(tt)
+        sun = observer.observe(_eph["sun"]).apparent()
+        moon = observer.observe(_eph["moon"]).apparent()
+        
+        # get the angular size of sun and moon, as seen from Earth's location
+        rs = np.arcsin(self.sun_radius / sun.distance().km)
+        rm = np.arcsin(self.moon_radius / moon.distance().km)
+        
+        # convenient functions that sf provides to calculate angular separation
+        sep = sun.separation_from(moon).radians
+        alt = sun.altaz()[0].radians # angular altitude of the sun above horizon
+        
         return EclipseResult(
-            obscuration=_overlap_fraction(rs, rm, sep)[()],
-            magnitude=np.maximum((rs + rm - sep) / (2 * rs), 0)[()],
-            separation_deg=deg(sep)[()], sun_radius_deg=deg(rs)[()],
-            moon_radius_deg=deg(rm)[()], sun_altitude_deg=deg(alt)[()],
+            obscuration=_overlap_fraction(rs, rm, sep),
+            magnitude=np.maximum((rs + rm - sep) / (2 * rs), 0),
+            separation=sep,
+            sun_radius=rs,
+            moon_radius=rm,
+            sun_altitude=alt,
         )
 
-    # ------------------------------------------------------------------ search
-    def find_eclipses(self, t0, t1, lat, lon, h=0.0, step_min=10.0, visible_only=True):
-        """Local eclipse maxima at a location in [t0, t1] (days). Returns [(t, EclipseResult)]."""
-        ts = np.arange(t0, t1, step_min / 1440.0)
-        sep = np.atleast_1d(self.at(ts, lat, lon, h).separation_deg)
-        idx = np.where((sep[1:-1] <= sep[:-2]) & (sep[1:-1] < sep[2:]))[0] + 1
-        found = []
+    def find_eclipses(
+        self,
+        t0, t1,
+        lat, lon,
+        h=0.0,
+        step_min=10.0,
+        visible_only=True
+    ) -> list[tuple[float | np.ndarray, EclipseResult]]:
+        """Finds local eclipse maxima at a location in [t0, t1] (days in j2000).
+        """
+        MINUTES_PER_DAY = 1440.0
+        TERNARY_ITERATIONS = 60
+        
+        def separation_at(t):
+            return self.at(t, lat, lon, h).separation_deg
+        
+        ts = np.arange(t0, t1, step_min / MINUTES_PER_DAY)
+        sep = np.atleast_1d(separation_at(ts))
+        
+        is_minimum = (sep[1:-1] <= sep[:-2]) & (sep[1:-1] < sep[2:])
+        idx = np.flatnonzero(is_minimum) + 1
+        
+        eclipses = []
         for i in idx:
             lo, hi = ts[i - 1], ts[i + 1]
-            for _ in range(60):  # ternary search on separation
-                a, b = lo + (hi - lo) / 3, hi - (hi - lo) / 3
-                if self.at(a, lat, lon, h).separation_deg < self.at(b, lat, lon, h).separation_deg:
+            # find maxima in a time period [lo; hi]
+            for _ in range(TERNARY_ITERATIONS):
+                third = (hi - lo) / 3
+                a, b = lo + third, hi - third
+                
+                if separation_at(a) < separation_at(b):
                     hi = b
                 else:
                     lo = a
-            tm = 0.5 * (lo + hi)
-            res = self.at(tm, lat, lon, h)
+            
+            t_max = 0.5 * (lo + hi)
+            res = self.at(t_max, lat, lon, h)
             if res.obscuration > 0 and (res.visible or not visible_only):
-                found.append((tm, res))
-        return found
+                # keep only the eclipses which obscuration is >0, so area obscured
+                # is non-zero. Also, filter by whether visible from Earth location
+                # or obscured by the Earth itself
+                eclipses.append((t_max, res))
+        
+        return eclipses
+
+    def shadow_point(self, t):
+        """Sub-shadow point (lat, lon in deg) at Skyfield Time t, or None if the axis misses Earth."""
+        earth = _eph["earth"].at(t)
+        
+        sun = earth.observe(_eph["sun"]).frame_xyz(itrs).km   # sun in itrs
+        moon = earth.observe(_eph["moon"]).frame_xyz(itrs).km # moon in itrs
+
+        # normalized direction from Sun to Moon
+        shadow_axis = (moon - sun) / np.linalg.norm(moon - sun)
+        
+        surface_point = self.nearest_ellipsoid_intersection(moon, shadow_axis)
+        if surface_point is None:
+            return None
+        
+        position = ITRSPosition(sf.Distance(km=surface_point)).at(t)
+        lat, lon = sf.wgs84.latlon_of(position)
+        return lat.degrees, lon.degrees
+        
+    def nearest_ellipsoid_intersection(self, origin, direction):
+        """First point where the ray origin + s * direction meets the Earth ellipsoid, or None."""
+        inv_radii_sq = np.array([
+            1 / self.earth_radius**2,
+            1 / self.earth_radius**2,
+            1 / self.earth_polar_radius**2,
+        ])
+    
+        a = np.sum(inv_radii_sq * direction * direction)
+        b = 2 * np.sum(inv_radii_sq * origin * direction)
+        c = np.sum(inv_radii_sq * origin * origin) - 1
+    
+        discriminant = b * b - 4 * a * c
+        if discriminant < 0:
+            return None
+    
+        distance = (-b - np.sqrt(discriminant)) / (2 * a)
+        return origin + direction * distance
 
 
-def shadow_point(t):
-    """Sub-shadow point (lat, lon in deg) at Skyfield Time t, or None if the axis misses Earth."""
-    e = _eph["earth"].at(t)
-    sun = e.observe(_eph["sun"]).frame_xyz(itrs).km
-    moon = e.observe(_eph["moon"]).frame_xyz(itrs).km
-    d = (moon - sun) / np.linalg.norm(moon - sun)
-    a, b = 6378.137, 6378.137 * (1 - 1 / 298.257223563)
-    w = np.array([1 / a**2, 1 / a**2, 1 / b**2])
-    A, B, C = np.sum(w * d * d), 2 * np.sum(w * moon * d), np.sum(w * moon * moon) - 1
-    disc = B * B - 4 * A * C
-    if disc < 0:
-        return None
-    p = moon + d * (-B - np.sqrt(disc)) / (2 * A)
-    lon = np.degrees(np.arctan2(p[1], p[0]))
-    e2 = 1 - (b / a) ** 2
-    lat = np.arctan2(p[2], np.hypot(p[0], p[1]))
-    for _ in range(5):
-        N = a / np.sqrt(1 - e2 * np.sin(lat) ** 2)
-        lat = np.arctan2(p[2] + e2 * N * np.sin(lat), np.hypot(p[0], p[1]))
-    return np.degrees(lat), lon
-
-
-def candidate_eclipses(t0, t1, max_sep_deg=1.7):
-    """t0, t1: Skyfield Time objects. Returns Time of new moons that can cause an eclipse"""
-    times, phases = almanac.find_discrete(t0, t1, almanac.moon_phases(_eph))
-    earth, out = _eph["earth"], []
-    for t in times[phases == 0]:
-        e = earth.at(t)
-        sep = e.observe(_eph["sun"]).apparent().separation_from(
-            e.observe(_eph["moon"]).apparent()).degrees
-        if sep < max_sep_deg:
-            out.append(t)
-    return out
+    def candidate_eclipses(self, t0: sf.Time, t1: sf.Time, max_sep_deg=1.7) -> list[sf.Time]:
+        """Finds the new moons that might potentially be an eclipse (separated by threshold).
+        
+        t0: Start of time period.
+        t1: End of time period.
+        max_sep_deg: Separation threshold
+        """
+        earth, sun, moon = _eph["earth"], _eph["sun"], _eph["moon"]
+        
+        times, phases = almanac.find_discrete(t0, t1, almanac.moon_phases(_eph))
+        
+        output = []
+        
+        for t in times[phases == 0]:
+            e = earth.at(t)
+            sep = e.observe(sun).apparent().separation_from(
+                e.observe(moon).apparent()).degrees
+            if sep < max_sep_deg:
+                output.append(t)
+        return output
 
 
 def main() -> None:
@@ -185,7 +258,7 @@ def main() -> None:
     
     eclipses_at_location = []
     eclipses_list = []
-    for t in candidate_eclipses(t0, t1):
+    for t in model.candidate_eclipses(t0, t1):
         tj = float(t.tt) - 2451545.0
         
         eclipse_data: dict | None = None
@@ -200,10 +273,12 @@ def main() -> None:
                         "end": None,
                         "maxima": when.isoformat(),
                     },
-                    "obscuration": r.obscuration,
+                    "obscuration": r.obscuration[()],
+                    "magnitude": r.magnitude[()]
                 }
             else:
-                assert False, "TODO: What to do here, eclipse happened twice?"
+                assert False, "TODO: What to do here, eclipse happened twice? " \
+                              "Never happened so far, but you never know..."
         
         # if the eclipse_data is None, meaning the eclipse did not happen at
         # the location of interest, record only if eclipse is expected
@@ -213,14 +288,14 @@ def main() -> None:
         track = []
         for dm in range(-180, 181, 2):
             tt = _ts.tt_jd(t.tt + dm / 1440)
-            p = shadow_point(tt)
+            p = model.shadow_point(tt)
             if p:
                 track.append({
                     "t": tt.utc_datetime().isoformat(),
                     "lat": p[0],
                     "lon": p[1]
                 })
-        
+
         if track:
             eclipses_list.append({
                 "range": {
@@ -232,7 +307,7 @@ def main() -> None:
         else:
             print(f"Bad solar eclipse at {t.utc_datetime()}")
             pass # the eclipse was either partial (no umbra) or wasn't possible
-        
+
     with open("eclipses_data.json", "w") as f:
         json.dump({
             "range": {
@@ -242,7 +317,7 @@ def main() -> None:
             "eclipses": eclipses_list,
         }, f, indent=2)
     print("Saved potential eclipses data to eclipses_data.json")
-    
+
     with open("eclipses_at_location.json", "w") as f:
         json.dump({
             "range": {
