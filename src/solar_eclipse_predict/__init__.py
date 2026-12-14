@@ -250,7 +250,16 @@ class EclipseModel:
         distance = (-b - np.sqrt(discriminant)) / (2 * a)
         return origin + direction * distance
     
-    def shadow_point(self, t):
+    def _to_latlon_degrees(self, itrs_point_km: np.ndarray, t: sf.Time, swapped: bool=True):
+        position = ITRSPosition(sf.Distance(km=itrs_point_km)).at(t)
+        latitude, longitude = sf.wgs84.latlon_of(position)
+        
+        if swapped:
+            return longitude.degrees, latitude.degrees
+        else:
+            return latitude.degrees, longitude.degrees
+
+    def shadow_point(self, t: sf.Time):
         """Sub-shadow point (lat, lon in deg) at Skyfield Time t, or None if the axis misses Earth."""
         earth = _eph["earth"].at(t)
         
@@ -264,9 +273,86 @@ class EclipseModel:
         if surface_point is None:
             return None
         
-        position = ITRSPosition(sf.Distance(km=surface_point)).at(t)
-        lat, lon = sf.wgs84.latlon_of(position)
-        return lat.degrees, lon.degrees
+        return self._to_latlon_degrees(surface_point, t)
+    
+    def _perpendicular_basis(self, axis: np.ndarray):
+        """Generates 2 basis vectors that describe a basis perpendicular to the axis"""
+        helper = np.array([0.0, 0.0, 1.0]) if abs(axis[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        u = np.cross(axis, helper)
+        u /= np.linalg.norm(u)
+        v = np.cross(axis, u)
+        return u, v
+
+    def _limb_points(self, axis: np.ndarray, n_points: int):
+        """Points on the Earth ellipsoid whose surface normal is perpendicular to axis."""
+        inv_radii_sq = np.array([
+            1 / self.earth_radius**2,
+            1 / self.earth_radius**2,
+            1 / self.earth_polar_radius**2,
+        ])
+        plane_normal = inv_radii_sq * axis
+        e1, e2 = self._perpendicular_basis(plane_normal / np.linalg.norm(plane_normal))
+    
+        points = []
+        for angle in np.linspace(0, 2 * np.pi, n_points, endpoint=False):
+            direction = np.cos(angle) * e1 + np.sin(angle) * e2
+            points.append(direction / np.sqrt(np.sum(inv_radii_sq * direction * direction)))
+        return points
+
+    def shadow_ring(self, t: sf.Time, n_rays: int=360, umbra: bool=False):
+        """Does a raycast and returns a list of points that land on Earth, which
+        would be classified as edges of penumbra or umbra, as per parameter.
+        
+        t: time of occurrence
+        n_rays: number of points to create for the ring
+        umbra: whether the points represent an umbra or penumbra
+        """
+        earth = _eph["earth"].at(t)
+        sun: np.ndarray = earth.observe(_eph["sun"]).frame_xyz(itrs).km   # sun in itrs
+        moon: np.ndarray = earth.observe(_eph["moon"]).frame_xyz(itrs).km # moon in itrs
+        
+        separation = np.linalg.norm(moon - sun)
+        shadow_axis = (moon - sun) / separation
+    
+        if umbra:
+            half_angle = np.arcsin((self.sun_radius - self.moon_radius) / separation)
+            apex_offset = self.moon_radius / np.sin(half_angle)
+            direction_sign = 1
+        else:
+            half_angle = np.arcsin((self.sun_radius + self.moon_radius) / separation)
+            apex_offset = -self.moon_radius / np.sin(half_angle)
+            direction_sign = -1
+    
+        apex = moon + shadow_axis * apex_offset
+        ring_radius = abs(apex_offset) * np.tan(half_angle)
+        u, v = self._perpendicular_basis(shadow_axis)
+    
+        boundary = []
+        for angle in np.linspace(0, 2 * np.pi, n_rays, endpoint=False):
+            origin = moon + ring_radius * (np.cos(angle) * u + np.sin(angle) * v)
+            direction = direction_sign * (apex - origin)
+            direction /= np.linalg.norm(direction)
+    
+            surface_point = self._nearest_ellipsoid_intersection(origin, direction)
+            if surface_point is not None:
+                boundary.append(surface_point)
+    
+        if len(boundary) < n_rays:
+            for point in self._limb_points(shadow_axis, n_rays):
+                offset = point - apex
+                cos_angle = abs(np.dot(offset, shadow_axis)) / np.linalg.norm(offset)
+                if cos_angle >= np.cos(half_angle):
+                    boundary.append(point)
+    
+        if not boundary:
+            return []
+ 
+        plane_coords = np.array([[np.dot(p, u), np.dot(p, v)] for p in boundary])
+        center = plane_coords.mean(axis=0)
+        angles = np.arctan2(plane_coords[:, 1] - center[1], plane_coords[:, 0] - center[0])
+        boundary = [boundary[i] for i in np.argsort(angles)]
+    
+        return [self._to_latlon_degrees(point, t) for point in boundary]
     
     def candidate_eclipses(self, t0: sf.Time, t1: sf.Time, max_sep_deg=1.7) -> list[sf.Time]:
         """Finds the new moons that might potentially be an eclipse (separated by threshold).
@@ -298,12 +384,12 @@ def to_j2000(t) -> sf.Time:
 def main() -> None:
     model = EclipseModel()
     
-    t0 = _ts.utc(2014, 1, 1)
-    t1 = _ts.utc(2017, 1, 1)
+    t0 = _ts.utc(2025, 1, 1)
+    t1 = _ts.utc(2027, 1, 1)
     t0_date, t1_date = t0.utc_datetime(), t1.utc_datetime()
     assert isinstance(t0_date, datetime) and isinstance(t1_date, datetime)
     
-    lat, lon = 71.2, -97.2
+    lat, lon = 41.185856, 0.791757
     
     eclipses_at_location = []
     eclipses_list = []
@@ -315,7 +401,7 @@ def main() -> None:
             t_max, r = result.t_max, result.res
             when = to_j2000(t_max).utc_datetime()
             print(f"{when:%Y-%m-%d %H:%M:%S} UTC  obscuration={r.obscuration:.3f}")
-            
+ 
             start_time = to_j2000(result.t_start).utc_datetime()
             end_time = to_j2000(result.t_end).utc_datetime()
             
@@ -336,26 +422,40 @@ def main() -> None:
             else:
                 assert False, "TODO: What to do here, eclipse happened twice? " \
                               "Never happened so far, but you never know..."
-        
+
         # if the eclipse_data is None, meaning the eclipse did not happen at
         # the location of interest, record only if eclipse is expected
-        if eclipse_data is not None:
+        # and if it fits the criteria for an interesting eclipse, so obscuration
+        # higher than some value
+        if eclipse_data is not None and eclipse_data['obscuration'] >= 0.5:
             eclipses_at_location.append(eclipse_data)
         
+        # within +-3 hours of a candidate eclipse, what is the track of the moon's
+        # shadow
         track = []
         for dm in range(-180, 181, 2):
             tt = _ts.tt_jd(t.tt + dm / 1440)
             p = model.shadow_point(tt)
+            
+            N_RAYS = 90
+            
+            outline_penumbra = model.shadow_ring(tt, n_rays=N_RAYS)
+            outline_umbra = model.shadow_ring(tt, n_rays=N_RAYS, umbra=True)
 
             t_date = tt.utc_datetime()
             assert isinstance(t_date, datetime)
             
-            if p:
-                track.append({
-                    "t": t_date.isoformat(),
-                    "lat": p[0],
-                    "lon": p[1]
-                })
+            if not outline_umbra or not outline_penumbra:
+                # NOTE: bad eclipse track, we do not care about
+                # umbra-less eclipses either (for now)
+                continue
+            
+            track.append({
+                "t": t_date.isoformat(),
+                "center": p, # can be None
+                "penumbra": outline_penumbra,
+                "umbra": outline_umbra,
+            })
 
         if track:
             eclipses_list.append({
@@ -367,9 +467,6 @@ def main() -> None:
             })
         else:
             print(f"Bad solar eclipse at {t.utc_datetime()}")
-            # the eclipse was either partial (no umbra) or wasn't possible
-            # TODO: partial eclipse modelling
-            pass
 
     with open("eclipses_data.json", "w") as f:
         json.dump({
@@ -378,7 +475,7 @@ def main() -> None:
                 "to": t1_date.isoformat(),
             },
             "eclipses": eclipses_list,
-        }, f, indent=2)
+        }, f)
     print("Saved potential eclipses data to eclipses_data.json")
 
     with open("eclipses_at_location.json", "w") as f:
